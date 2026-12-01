@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-make139cas CLI – 生成移动云盘(139) CAS 文件
+make139cas CLI – 生成移动云盘(139) / 天翼云盘(189) CAS 文件
 
 用法:
   make139cas [全局选项] [局部选项] <源1> [局部选项] <源2> ...
@@ -29,6 +29,11 @@ make139cas CLI – 生成移动云盘(139) CAS 文件
   --allow-refetch-nonseekable 允许重新获取不支持断点的流 (局部)
   --allow-refetch-nonseekable-all 全局版
   --name STR                  显式设置 CAS 内 name 字段 (局部, 不能含 /)
+  -T LIST, --target-all LIST  全局: 生成哪种 CAS, 逗号分隔 139/189
+                              默认 139,189 (即双填版, 两家都能认)
+                              139 -> 填 sha256 (移动秒传)
+                              189 -> 填 md5/sliceMd5 (天翼秒传)
+                              注意: 只有全局 -T, 不提供局部 -t/--target
 """
 
 import base64
@@ -37,6 +42,7 @@ import ctypes.util
 import ftplib
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -44,6 +50,8 @@ import sys
 import time
 import urllib.parse
 from collections import OrderedDict
+
+MIB = 1024 * 1024
 
 # ----------------------------------------------------------------------
 # libcurl 常量和函数声明 (通过 ctypes)
@@ -144,19 +152,68 @@ CURL_HEADERFUNC = ctypes.CFUNCTYPE(ctypes.c_size_t, ctypes.c_char_p, ctypes.c_si
 # ----------------------------------------------------------------------
 # 工具函数
 # ----------------------------------------------------------------------
-def encode_cas139(name, size, sha256_hex, create_time=None):
-    """生成 Base64 紧凑 JSON CAS 字符串"""
+def encode_cas139(name, size, sha256_hex, create_time=None,
+                  md5_hex="", slice_md5_hex=""):
+    """生成 Base64 紧凑 JSON CAS 字符串。
+
+    sha256_hex   : 移动(139)秒传哈希, 小写; 不需要时传 ""
+    md5_hex      : 天翼(189)整文件 MD5, 大写; 不需要时传 ""
+    slice_md5_hex: 天翼(189)分片 MD5, 大写; 不需要时传 ""
+    """
     payload = OrderedDict([
         ("name", name),
         ("size", size),
-        ("md5", ""),
-        ("sliceMd5", ""),
-        ("sha256", sha256_hex),
+        ("md5", md5_hex or ""),
+        ("sliceMd5", slice_md5_hex or ""),
+        ("sha256", sha256_hex or ""),
         ("recover_pass", ""),
         ("create_time", create_time or str(int(time.time()))),
     ])
     js = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
     return base64.b64encode(js.encode()).decode()
+
+
+def cas_slice_size(size):
+    """天翼 CAS 分片大小: 由文件大小唯一决定(与 189pc 驱动 partSize 一致)。"""
+    default = 10 * MIB
+    if size > default * 2 * 999:
+        return max(math.ceil((size / 1999) / default), 5) * default
+    if size > default * 999:
+        return default * 2
+    return default
+
+
+def slice_md5_from_pieces(pieces_upper, file_md5_upper):
+    """由逐片 MD5(大写)合成 sliceMd5。"""
+    if not pieces_upper:
+        return file_md5_upper
+    if len(pieces_upper) == 1:
+        return pieces_upper[0]
+    joined = "\n".join(pieces_upper)
+    return hashlib.md5(joined.encode("utf-8")).hexdigest().upper()
+
+
+def parse_targets(value):
+    """解析 -T/--target-all: 逗号分隔的 139/189, 默认 139,189。
+    返回 (need_139, need_189)。"""
+    if not value:
+        return True, True
+    parts = [p.strip() for p in str(value).split(',') if p.strip()]
+    if not parts:
+        return True, True
+    need_139 = False
+    need_189 = False
+    for p in parts:
+        if p == '139':
+            need_139 = True
+        elif p == '189':
+            need_189 = True
+        else:
+            raise ValueError(f"Unknown target: {p} (only 139/189 allowed)")
+    if not need_139 and not need_189:
+        raise ValueError("No valid target; use 139, 189 or 139,189")
+    return need_139, need_189
+
 
 def sanitize_filename(name):
     """替换非法文件名字符为下划线"""
@@ -202,6 +259,7 @@ def parse_args(argv):
         'retry_fatal': False,
         'allow_refetch_nonseekable': False,
         'output': None,  # 全局 -O 设置
+        'target': '139,189',  # 全局 -T 设置
     }
     tasks = []
     current_local = {}
@@ -227,6 +285,18 @@ def parse_args(argv):
             global_opts['output'] = argv[i]
             i += 1
             continue
+        if arg == '-T':
+            i += 1
+            if i >= n:
+                sys.exit("Option -T requires a value")
+            global_opts['target'] = argv[i]
+            i += 1
+            continue
+        if arg.startswith('--target-all'):
+            val = _extract_value(argv, i)
+            global_opts['target'] = val
+            i += 2 if _has_equal(arg) else 1
+            continue
         if arg.startswith('--retry-all'):
             val = _extract_value(argv, i)
             global_opts['retry'] = int(val)
@@ -249,7 +319,7 @@ def parse_args(argv):
         # 局部选项 (小写单字母或长选项)
         if arg.startswith('--'):
             optname, optval = _split_longopt(arg)
-            if optname in ('output', 'retry', 'retry-delay', 'name'):
+            if optname in ('output', 'retry', 'retry-delay', 'name', 'size'):
                 if optval is None:
                     i += 1
                     if i >= n:
@@ -270,12 +340,12 @@ def parse_args(argv):
             continue
         if arg.startswith('-') and len(arg) == 2 and arg[1].islower():
             optchar = arg[1]
-            if optchar in ('o', 'r', 'd'):
+            if optchar in ('o', 'r', 'd', 's'):
                 i += 1
                 if i >= n:
                     sys.exit(f"Option -{optchar} requires a value")
                 val = argv[i]
-                mapping = {'o': 'output', 'r': 'retry', 'd': 'retry_delay'}
+                mapping = {'o': 'output', 'r': 'retry', 'd': 'retry_delay', 's': 'size'}
                 current_local[mapping[optchar]] = val
             elif optchar == 'f':
                 current_local['force'] = True
@@ -316,6 +386,93 @@ def _split_longopt(arg):
         return arg.lstrip('-').replace('-', '_'), None
 
 # ----------------------------------------------------------------------
+# 哈希累加器: 一遍流式同时算 SHA256(139) 与 MD5/逐片MD5(189)
+# ----------------------------------------------------------------------
+class HashAccumulator:
+    """按目标按需维护 sha256 / 整文件 md5 / 天翼逐片 md5。
+
+    189 的 sliceMd5 依赖固定分片边界, 因此喂数据要按"不超过单片"的块喂入,
+    本类内部负责把任意长度的 chunk 切成天翼分片边界。
+    """
+    def __init__(self, need_139, need_189, known_size=None):
+        self.need_139 = need_139
+        self.need_189 = need_189
+        self.total_bytes = 0
+        self.sha256 = hashlib.sha256() if need_139 else None
+        self.whole_md5 = hashlib.md5() if need_189 else None
+        self.pieces = [] if need_189 else None
+        # known_size: 若调用方已经知道最终大小(本地 stat / Content-Length /
+        # FTP SIZE / --size), 则分片大小从一开始就固定, 边界与天翼一致。
+        # 为 None 时退化为旧的“随增长动态调整”行为(仅用于无法预知长度的源,
+        # 且此时不应需要 189)。
+        self._known_size = known_size
+        if need_189:
+            self._slice_size = cas_slice_size(known_size if known_size is not None else 0)
+            self._cur_piece = hashlib.md5()
+            self._cur_piece_len = 0
+        else:
+            self._slice_size = 0
+            self._cur_piece = None
+            self._cur_piece_len = 0
+
+    def _maybe_resize_slice(self):
+        # 若最终大小已知, 分片大小固定不变, 无需调整。
+        if self._known_size is not None:
+            return
+        # 否则(长度未知)随 size 增长阈值可能变化 —— 旧行为。
+        new_ss = cas_slice_size(self.total_bytes)
+        if new_ss != self._slice_size:
+            # 边界规则改变: 把当前已积累的片封口(按旧尺寸已写入的部分)
+            if self._cur_piece_len > 0:
+                self.pieces.append(self._cur_piece.hexdigest().upper())
+                self._cur_piece = hashlib.md5()
+                self._cur_piece_len = 0
+            self._slice_size = new_ss
+
+    def update(self, data):
+        if self.need_139:
+            self.sha256.update(data)
+        if self.need_189:
+            view = memoryview(data)
+            off = 0
+            n = len(data)
+            while off < n:
+                self._maybe_resize_slice()
+                space = self._slice_size - self._cur_piece_len
+                take = min(space, n - off)
+                chunk = view[off:off + take]
+                self.whole_md5.update(chunk)
+                self._cur_piece.update(chunk)
+                self._cur_piece_len += take
+                off += take
+                if self._cur_piece_len >= self._slice_size:
+                    self.pieces.append(self._cur_piece.hexdigest().upper())
+                    self._cur_piece = hashlib.md5()
+                    self._cur_piece_len = 0
+        self.total_bytes += len(data)
+
+    def finalize(self):
+        md5_hex = ""
+        slice_md5_hex = ""
+        if self.need_189:
+            if self._cur_piece_len > 0:
+                self.pieces.append(self._cur_piece.hexdigest().upper())
+                self._cur_piece = None
+                self._cur_piece_len = 0
+            file_md5 = self.whole_md5.hexdigest().upper()
+            md5_hex = file_md5
+            slice_md5_hex = slice_md5_from_pieces(self.pieces, file_md5)
+        sha_hex = self.sha256.hexdigest() if self.need_139 else ""
+        return {
+            "size": self.total_bytes,
+            "sha256": sha_hex,
+            "md5": md5_hex,
+            "sliceMd5": slice_md5_hex,
+            "pieces": self.pieces or [],
+            "slice_size": self._slice_size if self.need_189 else 0,
+        }
+
+# ----------------------------------------------------------------------
 # 数据源基类和实现
 # ----------------------------------------------------------------------
 class DataSource:
@@ -326,26 +483,97 @@ class DataSource:
         self.name = None          # CAS 内 name 字段
         self.default_output = None # 默认输出路径（不含 .cas 扩展名？我们会在外面加 .cas）
         self.total_bytes = 0
-        self.sha256_hash = hashlib.sha256()
-        self._finished = False
+        # 目标解析(全局 -T): 决定算哪些哈希
+        try:
+            self.need_139, self.need_189 = parse_targets(opts.get('target'))
+        except ValueError as e:
+            sys.exit(f"[ERROR] -T/--target-all: {e}")
+        # --size (局部): 声明流总长度。用于长度未知源在需要 189 时固定分片边界。
+        self.declared_size = self._parse_declared_size(opts.get('size'))
+        # 源自身可预知的长度(本地 stat / Content-Length / FTP SIZE), 子类可覆盖。
+        self._intrinsic_size = None
+        self.acc = HashAccumulator(self.need_139, self.need_189)
+        self._result = None
+
+    # ---- 大小处理 ----
+    def _parse_declared_size(self, val):
+        if val is None or val == '':
+            return None
+        try:
+            n = int(val)
+        except (TypeError, ValueError):
+            sys.exit(f"[ERROR] --size must be a positive integer, got: {val}")
+        if n <= 0:
+            sys.exit(f"[ERROR] --size must be a positive integer, got: {val}")
+        return n
+
+    def resolved_size(self):
+        """返回该源可预知的最终长度: 优先 --size, 否则源自身长度; 都可能为 None。"""
+        if self.declared_size is not None:
+            return self.declared_size
+        return self._intrinsic_size
+
+    def check_size_usable(self):
+        """在开始传输前校验: 需要 189(分片) 时必须能预知长度, 否则报错退出。
+
+        规则:
+          - 需要 189 且最终长度无法预知(无 Content-Length / 非本地 / 无 --size)
+            -> 报错, 提示用 --size 或 -T 139。
+          - --size 与源自身长度(stat/Content-Length/SIZE)同时存在但不一致 -> 报错。
+        """
+        intrinsic = self._intrinsic_size
+        declared = self.declared_size
+        if declared is not None and intrinsic is not None and declared != intrinsic:
+            sys.exit(
+                f"[ERROR] --size={declared} 与实际长度不一致(源报告 {intrinsic})。"
+                f"请修正 --size 或去掉 --size。"
+            )
+        if self.need_189 and self.resolved_size() is None:
+            sys.exit(
+                f"[ERROR] 源 {self.source_str!r} 长度未知, 无法计算 189 的 sliceMd5。"
+                f"请用 --size <字节数> 声明总长度, 或改用 -T 139 只算移动版。"
+            )
+
+    def validate_transferred_size(self):
+        """传输完成后校验实际字节数与声明/预知长度一致。"""
+        expected = self.resolved_size()
+        if expected is not None and self.total_bytes != expected:
+            raise ValueError(
+                f"长度不符: 预期 {expected} 字节, 实际传输 {self.total_bytes} 字节"
+            )
 
     def derive_name_and_output(self):
         """子类实现：设置 self.name 和 self.default_output"""
         raise NotImplementedError
 
     def download_and_hash(self):
-        """执行下载/读取并计算哈希，完成后设置 total_bytes 和 sha256_hash"""
+        """执行下载/读取并计算哈希，完成后设置 total_bytes 与结果字典"""
         raise NotImplementedError
 
     def get_result(self):
-        """返回 (name, size, sha256_hex)"""
-        return self.name, self.total_bytes, self.sha256_hash.hexdigest()
+        """返回 (name, size, sha256_hex, md5_hex, slice_md5_hex)"""
+        r = self._result or {}
+        return (self.name, self.total_bytes,
+                r.get("sha256", ""), r.get("md5", ""), r.get("sliceMd5", ""))
+
+    def _finish(self):
+        self._result = self.acc.finalize()
+        self.total_bytes = self._result["size"]
 
 class LocalFileSource(DataSource):
     def __init__(self, path, opts):
         super().__init__(path, opts)
         self.path = path
         self.derive_name_and_output()
+        try:
+            self._intrinsic_size = os.path.getsize(path)
+        except OSError:
+            self._intrinsic_size = None
+        # 本地文件大小已知: 用固定分片边界重建累加器, 并校验 --size
+        self.check_size_usable()
+        if self.resolved_size() is not None:
+            self.acc = HashAccumulator(self.need_139, self.need_189,
+                                       known_size=self.resolved_size())
 
     def derive_name_and_output(self):
         if 'name' in self.opts:
@@ -360,13 +588,19 @@ class LocalFileSource(DataSource):
                 chunk = f.read(8 * 1024 * 1024)
                 if not chunk:
                     break
-                self.sha256_hash.update(chunk)
-                self.total_bytes += len(chunk)
+                self.acc.update(chunk)
+        self._finish()
+        self.validate_transferred_size()
 
 class StdinSource(DataSource):
     def __init__(self, opts):
         super().__init__('-', opts)
         self.derive_name_and_output()
+        # stdin 长度天然未知: 只能靠 --size。需要 189 时校验(无 --size 会报错退出)。
+        self.check_size_usable()
+        if self.resolved_size() is not None:
+            self.acc = HashAccumulator(self.need_139, self.need_189,
+                                       known_size=self.resolved_size())
 
     def derive_name_and_output(self):
         if 'name' in self.opts:
@@ -382,8 +616,9 @@ class StdinSource(DataSource):
             chunk = sys.stdin.buffer.read(8 * 1024 * 1024)
             if not chunk:
                 break
-            self.sha256_hash.update(chunk)
-            self.total_bytes += len(chunk)
+            self.acc.update(chunk)
+        self._finish()
+        self.validate_transferred_size()
 
 class HTTPSource(DataSource):
     """HTTP/HTTPS 源，使用 libcurl"""
@@ -394,6 +629,18 @@ class HTTPSource(DataSource):
         self._supports_range = False
         self._resume_pos = 0
         self.derive_name_and_output()
+        # 从 Content-Length 得到源自身长度(可能不存在 -> None)
+        cl = self._headers.get('content-length')
+        if cl is not None:
+            try:
+                self._intrinsic_size = int(cl)
+            except (TypeError, ValueError):
+                self._intrinsic_size = None
+        # 校验: --size 与 Content-Length 一致性; 需要 189 但长度未知则报错
+        self.check_size_usable()
+        if self.resolved_size() is not None:
+            self.acc = HashAccumulator(self.need_139, self.need_189,
+                                       known_size=self.resolved_size())
 
     def derive_name_and_output(self):
         if 'name' in self.opts:
@@ -469,6 +716,8 @@ class HTTPSource(DataSource):
             attempt += 1
             try:
                 self._do_download(resume_pos)
+                self._finish()
+                self.validate_transferred_size()
                 return
             except Exception as e:
                 if attempt > retry_count:
@@ -515,8 +764,7 @@ class HTTPSource(DataSource):
             def write_cb(data, size, nmemb, userdata):
                 total = size * nmemb
                 chunk = data[:total]
-                self.sha256_hash.update(chunk)
-                self.total_bytes += len(chunk)
+                self.acc.update(chunk)
                 return total
 
             _libcurl.curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, write_cb)
@@ -538,6 +786,12 @@ class FTPSource(DataSource):
         self._expected_size = None
         self._supports_resume = False
         self.derive_name_and_output()
+        # FTP SIZE 需要连接后才能取, 这里先用 --size(若有)固定分片边界。
+        # 需要 189 且既无 --size 也无法预知时, 我们无法在此刻判断是否可满足;
+        # 真正的“长度未知”报错推迟到 _do_ftp_download 取到 SIZE 之后。
+        if self.declared_size is not None:
+            self.acc = HashAccumulator(self.need_139, self.need_189,
+                                       known_size=self.declared_size)
 
     def derive_name_and_output(self):
         if 'name' in self.opts:
@@ -595,6 +849,7 @@ class FTPSource(DataSource):
             attempt += 1
             try:
                 self._do_ftp_download(host, port, user, passwd, path, resume_pos)
+                self._finish()
                 # 验证大小
                 if self._expected_size is not None and self.total_bytes != self._expected_size:
                     raise ValueError(
@@ -640,6 +895,18 @@ class FTPSource(DataSource):
             if self._expected_size is None:
                 self._expected_size = self._get_ftp_size(ftp, path)
                 self._check_resume_support(ftp)
+                # 现在知道了 FTP SIZE(或确认拿不到), 统一校验大小
+                self._intrinsic_size = self._expected_size
+                try:
+                    self.check_size_usable()
+                except SystemExit:
+                    raise ValueError(
+                        f"FTP 长度未知且需要 189 的 sliceMd5; 请用 --size 声明或 -T 139"
+                    )
+                # 以最终确定的长度固定分片边界重建累加器
+                if self.resolved_size() is not None:
+                    self.acc = HashAccumulator(self.need_139, self.need_189,
+                                               known_size=self.resolved_size())
 
             if resume_from > 0:
                 if self._supports_resume:
@@ -649,14 +916,11 @@ class FTPSource(DataSource):
 
             if resume_from == 0:
                 self.total_bytes = 0
-                self.sha256_hash = hashlib.sha256()
+                self.acc = HashAccumulator(self.need_139, self.need_189,
+                                           known_size=self.resolved_size())
 
-            buf = bytearray()
             def callback(data):
-                nonlocal buf
-                buf.extend(data)
-                self.sha256_hash.update(data)
-                self.total_bytes += len(data)
+                self.acc.update(data)
 
             ftp.retrbinary(f'RETR {path}', callback)
         finally:
@@ -744,7 +1008,12 @@ def process_source(source_str, local_opts, global_opts):
         return False
 
     # 流式读取并计算哈希
-    print(f"[HASH] {src.name} ...", flush=True)
+    targets = []
+    if src.need_139:
+        targets.append('139')
+    if src.need_189:
+        targets.append('189')
+    print(f"[HASH] {src.name} (target={','.join(targets)}) ...", flush=True)
     t0 = time.perf_counter()
     try:
         src.download_and_hash()
@@ -753,14 +1022,20 @@ def process_source(source_str, local_opts, global_opts):
         return False
     elapsed = time.perf_counter() - t0
 
-    name, size, sha256_hex = src.get_result()
-    cas_str = encode_cas139(name, size, sha256_hex)
+    name, size, sha256_hex, md5_hex, slice_md5_hex = src.get_result()
+    cas_str = encode_cas139(name, size, sha256_hex,
+                            md5_hex=md5_hex, slice_md5_hex=slice_md5_hex)
 
     with open(final_path, 'w', encoding='ascii') as f:
         f.write(cas_str)
 
     speed = size / 1024**2 / elapsed if elapsed > 0 else 0
-    print(f"[OK] {final_path} ({size:,} B, sha256={sha256_hex[:16]}..., "
+    extra = ""
+    if sha256_hex:
+        extra += f", sha256={sha256_hex[:16]}..."
+    if md5_hex:
+        extra += f", md5={md5_hex[:16]}..."
+    print(f"[OK] {final_path} ({size:,} B{extra}, "
           f"{elapsed:.1f}s, {speed:.0f} MB/s)")
     return True
 
